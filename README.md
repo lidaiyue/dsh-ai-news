@@ -6,6 +6,8 @@
 
 内容来源：[Today for AI 全部 AI 动态](https://todayforai.com/zh/news)，热点榜链接至 [24h AI 热点榜](https://todayforai.com/zh/hot)。插件解析页面中的标题、摘要、发布时间、原始来源及热点名次、热度和信源数。
 
+![A DSH Web session](screenshots/ai-news.png)
+
 ## 安装
 
 ```sh
