@@ -1,0 +1,4 @@
+# Mount the rotating AI news chip in the DSH conversation header.
+- insert:
+    - id: ai-news
+      name: 'dsh-ai-news'
