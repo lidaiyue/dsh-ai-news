@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "Show rotating AI headlines and Today for AI's top 24-hour stories in the DSH conversation header.",
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
@@ -48,5 +51,8 @@
     "ai",
     "news",
     "headlines"
-  ]
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
 }
