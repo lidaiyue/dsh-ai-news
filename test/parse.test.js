@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { decodeHtml, isLoopbackRequest, parseClockTimestamp, parseTodayForAi, parseTodayHotTopics, safeLink } from "../lib/index.js";
+import { decodeHtml, isLoopbackRequest, parseClockTimestamp, parseTodayForAi, parseTodayHotTopics, safeLink, wantsRefresh } from "../lib/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -60,28 +60,37 @@ test("a page with no recognisable story fails loudly instead of reporting empty 
   assert.throws(() => parseTodayForAi("<html><body><p>Nothing here</p></body></html>"), /没有识别到/);
 });
 
-function request({ host, origin, remoteAddress }) {
+function request({ host, origin, remoteAddress, fetchSite }) {
   const headers = {};
   if (host !== undefined) headers.host = host;
   if (origin !== undefined) headers.origin = origin;
+  if (fetchSite !== undefined) headers["sec-fetch-site"] = fetchSite;
   const req = { headers };
   if (remoteAddress !== undefined) req.socket = { remoteAddress };
   return req;
 }
 
 test("isLoopbackRequest allows loopback hosts and origins only", () => {
-  assert.equal(isLoopbackRequest(request({ host: "localhost:3000" })), true);
-  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:3000" })), true);
-  assert.equal(isLoopbackRequest(request({ host: "[::1]:3000" })), true);
+  assert.equal(isLoopbackRequest(request({ host: "localhost:3000" })), false);
+  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:3000" })), false);
+  assert.equal(isLoopbackRequest(request({ host: "[::1]:3000" })), false);
   assert.equal(isLoopbackRequest(request({ host: "localhost:3000", origin: "http://localhost:3000" })), true);
   assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:8787", origin: "http://127.0.0.1:8787" })), true);
   assert.equal(isLoopbackRequest(request({ host: "[::1]:3000", origin: "http://[::1]:3000" })), true);
-  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1", remoteAddress: "127.0.0.1" })), true);
-  assert.equal(isLoopbackRequest(request({ host: "[::1]:3000", remoteAddress: "::1" })), true);
-  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1", remoteAddress: "::ffff:127.0.0.1" })), true);
+  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1", origin: "http://127.0.0.1", remoteAddress: "127.0.0.1" })), true);
+  assert.equal(isLoopbackRequest(request({ host: "[::1]:3000", origin: "http://[::1]:3000", remoteAddress: "::1" })), true);
+  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1", origin: "http://127.0.0.1", remoteAddress: "::ffff:127.0.0.1" })), true);
   assert.equal(isLoopbackRequest(request({ host: "example.com" })), false);
   assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:3000", origin: "https://news.example" })), false);
   assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:3000", origin: "http://[::1]:3000", remoteAddress: "203.0.113.4" })), false);
+  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:3000", origin: "http://127.0.0.1:9999" })), false);
+  assert.equal(isLoopbackRequest(request({ host: "127.0.0.1:3000", origin: "http://127.0.0.1:3000", fetchSite: "same-site" })), false);
+});
+
+test("wantsRefresh only accepts x-dsh-ai-news-refresh and ignores query param", () => {
+  assert.equal(wantsRefresh({ url: "/plugins/dsh-ai-news/status?refresh=1", headers: {} }), false);
+  assert.equal(wantsRefresh({ url: "/plugins/dsh-ai-news/status", headers: { "x-dsh-ai-news-refresh": "1" } }), true);
+  assert.equal(wantsRefresh({ url: "/plugins/dsh-ai-news/status", headers: { "x-dsh-ai-news-refresh": "0" } }), false);
 });
 
 test("decodeHtml decodes news-title entities and skips NUL and surrogates", () => {
