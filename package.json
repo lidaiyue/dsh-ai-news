@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-news",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Show rotating AI headlines and Today for AI's top 24-hour stories in the DSH conversation header.",
   "type": "module",
   "engines": {
@@ -12,9 +12,13 @@
     "./client": "./lib/client.js",
     "./package.json": "./package.json"
   },
+  "scripts": {
+    "test": "node --test"
+  },
   "files": [
     "lib/index.js",
     "lib/client.js",
+    "lib/request-trust.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -42,7 +46,7 @@
   },
   "license": "MIT",
   "peerDependencies": {
-    "react": "^18.2.0"
+    "react": "^18.2.0 || ^19.3.1"
   },
   "keywords": [
     "dsh",
