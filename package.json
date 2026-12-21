@@ -1,6 +1,6 @@
 {
   "name": "@lidaiyue/dsh-ai-news",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Show rotating AI headlines and Today for AI's top 24-hour stories in the DSH conversation header.",
   "type": "module",
   "engines": {
@@ -19,10 +19,15 @@
     "lib/index.js",
     "lib/client.js",
     "lib/request-trust.js",
+    "docs",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

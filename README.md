@@ -6,6 +6,8 @@
 
 内容来源：[Today for AI](https://todayforai.com/zh/news)、[AI 全网热点榜](https://todayforai.com/zh/hot)。
 
+![dsh-ai-news 界面预览](./docs/preview.png)
+
 ## 安装
 
 ```sh

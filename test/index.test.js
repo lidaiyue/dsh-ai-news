@@ -304,3 +304,18 @@ test("request-trust supports DSH 0.3 connection.admit() and rejects comma-only S
   assert.equal(loopbackRequest({ headers: { host: "127.0.0.1:3080", "sec-fetch-site": " , " }, socket: sock }), false);
   assert.equal(loopbackRequest({ headers: { host: "127.0.0.1:3080" }, socket: sock }), false);
 });
+
+test("parseTodayForAi skips decoy Flight arrays and ignores boolean scores", () => {
+  const payload = "5:[\"$\",\"div\",null,{\"children\":["
+    + "{\"items\":[{\"label\":\"nav\"}],\"radar\":[{\"label\":\"decoy\"}]},"
+    + "{\"items\":[{\"id\":\"art-2\",\"url\":\"https://www.ithome.com/2.htm\",\"source_name\":\"IT之家\",\"title\":\"真实快讯\",\"score\":true,\"published_at\":\"2026-12-16T21:00:00+08:00\"}],"
+    + "\"radar\":[{\"public_id\":\"story-real\",\"rank\":1,\"title\":\"真实热点\",\"heat\":42,\"source_count\":3}]"
+    + "}]}]\n";
+  const html = `<html><body><script>self.__next_f.push([1,${JSON.stringify(payload)}])</script></body></html>`;
+  const result = parseTodayForAi(html);
+  assert.equal(result.news.length, 1);
+  assert.equal(result.news[0].title, "真实快讯");
+  assert.equal(result.news[0].score, null);
+  assert.equal(result.hotTopics.length, 1);
+  assert.equal(result.hotTopics[0].title, "真实热点");
+});

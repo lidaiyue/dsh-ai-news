@@ -13,3 +13,4 @@ jobs:
         with:
           node-version: 22
       - run: find lib -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n1 node --check
+      - run: npm test

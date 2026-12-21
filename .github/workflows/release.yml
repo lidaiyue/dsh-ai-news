@@ -43,6 +43,9 @@ jobs:
       - name: Syntax check
         run: find lib -type f -name '*.js' -print0 | xargs -0 -n1 node --check
 
+      - name: Run tests
+        run: npm test
+
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
