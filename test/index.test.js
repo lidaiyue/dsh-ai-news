@@ -1,16 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import vm from "node:vm";
 import {
   createNewsStore,
+  extractJsonArray,
+  fetchTodayForAi,
+  fetchTodayHtml,
   parseClockTimestamp,
   parseTodayForAi,
   parseTodayHotBoard,
   parseTodayHotTopics,
+  readBoundedText,
   safeLink,
   statusHandler,
   wantsRefresh,
 } from "../lib/index.js";
-import { connectionVerdict, loopbackRequest } from "../lib/request-trust.js";
+import {
+  connectionVerdict,
+  loopbackRequest,
+  remoteAddressAllowed,
+  requestTrustDecision,
+} from "../lib/request-trust.js";
 
 const SAMPLE_HTML = `
 <html>
@@ -318,4 +331,374 @@ test("parseTodayForAi skips decoy Flight arrays and ignores boolean scores", () 
   assert.equal(result.news[0].score, null);
   assert.equal(result.hotTopics.length, 1);
   assert.equal(result.hotTopics[0].title, "真实热点");
+});
+
+test("createNewsStore applies failure backoff during cold start without cache", async () => {
+  let clock = 50_000;
+  let calls = 0;
+  let shouldFail = true;
+  const store = createNewsStore(async () => {
+    calls += 1;
+    if (shouldFail) throw new Error("cold upstream error");
+    return { news: [{ id: "ok" }], hotTopics: [], sourceStatus: [], updatedAt: "2026-12-01T00:00:00.000Z", stale: false, error: "" };
+  }, { now: () => clock, failureBackoffMs: 30_000 });
+
+  await assert.rejects(() => store.getNews(false), /cold upstream error/);
+  assert.equal(calls, 1);
+
+  clock += 10_000;
+  await assert.rejects(() => store.getNews(false), /cold upstream error/);
+  assert.equal(calls, 1);
+
+  clock += 25_000;
+  shouldFail = false;
+  const recovered = await store.getNews(false);
+  assert.equal(calls, 2);
+  assert.equal(recovered.news[0].id, "ok");
+});
+
+test("extractJsonArray terminates in linear time on malformed unclosed arrays", () => {
+  const malformed = "\"items\":[".repeat(5000);
+  const start = Date.now();
+  const result = extractJsonArray(malformed, "items");
+  const elapsedMs = Date.now() - start;
+  assert.equal(result, null);
+  assert.ok(elapsedMs < 500, `extractJsonArray took ${elapsedMs}ms on malformed stream`);
+});
+
+test("extractJsonArray skips an unclosed decoy before a valid array", () => {
+  const stream = "{\"items\":[{\"broken\":1}, {\"items\":[{\"id\":\"ok\",\"title\":\"real\"}]}";
+  const result = extractJsonArray(stream, "items", (arr) => arr.some((x) => x?.id === "ok"));
+  assert.deepEqual(result, [{ id: "ok", title: "real" }]);
+});
+
+test("parseTodayForAi encodes publicId in story links", () => {
+  const payload = "5:[\"$\",\"div\",null,{\"radar\":[{\"public_id\":\"story/a?b#c\",\"rank\":1,\"title\":\"编码测试\",\"heat\":10}]}]\n";
+  const html = `<html><body><script>self.__next_f.push([1,${JSON.stringify(payload)}])</script></body></html>`;
+  const result = parseTodayForAi(html);
+  assert.equal(result.hotTopics.length, 1);
+  assert.equal(result.hotTopics[0].url, "https://todayforai.com/zh/story/story%2Fa%3Fb%23c");
+});
+
+test("fetchTodayHtml requires HTTPS on redirects and cancels 3xx response bodies", async () => {
+  let cancelled = 0;
+  await assert.rejects(() => fetchTodayHtml("https://todayforai.com/zh/news", async () => ({
+    status: 302,
+    headers: new Headers({ location: "http://todayforai.com/zh/news" }),
+    body: { cancel: async () => { cancelled += 1; } },
+  })), /非受信任域名/);
+  assert.equal(cancelled, 1);
+
+  let hops = 0;
+  let cancelledOk = 0;
+  const html = await fetchTodayHtml("https://todayforai.com/zh/news", async (url) => {
+    hops += 1;
+    if (hops === 1) {
+      return {
+        status: 302,
+        headers: new Headers({ location: "https://www.todayforai.com/zh/news" }),
+        body: { cancel: async () => { cancelledOk += 1; } },
+      };
+    }
+    assert.equal(url, "https://www.todayforai.com/zh/news");
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => "<html>ok</html>",
+    };
+  });
+  assert.equal(html, "<html>ok</html>");
+  assert.equal(cancelledOk, 1);
+});
+
+test("request-trust fails closed on missing socket.remoteAddress, invalid admit(), and throwing connection", () => {
+  assert.equal(remoteAddressAllowed({ socket: {} }), false);
+  assert.equal(remoteAddressAllowed({ socket: { remoteAddress: "" } }), false);
+  assert.equal(remoteAddressAllowed({ socket: { remoteAddress: 42 } }), false);
+  assert.equal(remoteAddressAllowed({ socket: { remoteAddress: "127.0.0.1" } }), true);
+
+  assert.deepEqual(connectionVerdict({ admit: () => null }, {}), { status: 403 });
+  assert.deepEqual(connectionVerdict({ admit: () => true }, {}), { status: 403 });
+  assert.deepEqual(connectionVerdict({ admit: () => Promise.resolve({}) }, {}), { status: 403 });
+
+  const req = {
+    headers: { host: "127.0.0.1:3080", "sec-fetch-site": "same-origin" },
+    socket: { remoteAddress: "127.0.0.1" },
+  };
+  const throwingCtx = { get: (k) => (k === "connection" ? { admit() { throw new Error("fail"); } } : undefined) };
+  assert.deepEqual(requestTrustDecision(req, throwingCtx), { status: 403 });
+});
+
+test("extractHotHeat supports decimal heat values in text and mono spans", () => {
+  const html = `
+    <section>
+      <h2 id="news-hot-radar">24h AI 热点聚焦</h2>
+      <ol>
+        <li>
+          <a class="group/radar" href="/zh/story/d1">
+            <span>01</span>
+            <div><span>小数热度标签</span><div><span>模型</span></div></div>
+            <span><span>57.4</span>热度</span>
+          </a>
+        </li>
+        <li>
+          <a class="group/radar" href="/zh/story/d2">
+            <span>02</span>
+            <div><span>火焰小数热度</span><div><span>工具</span></div></div>
+            <span>🔥 12.8</span>
+          </a>
+        </li>
+      </ol>
+    </section>
+  `;
+  const topics = parseTodayHotTopics(html);
+  assert.equal(topics[0].heat, 57.4);
+  assert.equal(topics[1].heat, 12.8);
+
+  const boardHtml = `
+    <main>
+      <h1>AI 全网热点榜</h1>
+      <article>
+        <span>NO.01</span>
+        <h2><a href="/zh/story/b1">榜单小数</a></h2>
+        <span class="font-mono font-extrabold text-[var(--foreground)]">88.5</span>
+      </article>
+    </main>
+  `;
+  assert.equal(parseTodayHotBoard(boardHtml)[0].heat, 88.5);
+});
+
+test("readAttribute ignores data-href and reads real href attribute", () => {
+  const html = `
+    <div>12月2日</div>
+    <ul>
+      <li id="feed-card-attr">
+        <time>10:00</time>
+        <article>
+          <h3><a data-href="https://evil.example/bad" href="/zh/news/real">属性边界测试</a></h3>
+          <p>导语</p>
+          <p>摘要</p>
+        </article>
+      </li>
+    </ul>
+  `;
+  const result = parseTodayForAi(html);
+  assert.equal(result.news.length, 1);
+  assert.equal(result.news[0].url, "https://todayforai.com/zh/news/real");
+});
+
+test("parseStoryTopics uses strict finite number parsing for rank, heat, and sourceCount", () => {
+  const payload = "5:[\"$\",\"div\",null,{\"radar\":["
+    + "{\"public_id\":\"s1\",\"rank\":true,\"title\":\"布尔值测试\",\"heat\":false,\"source_count\":null},"
+    + "{\"public_id\":\"s2\",\"rank\":\"  \",\"title\":\"空白测试\",\"heat\":\"   \",\"sourceCount\":\"\"},"
+    + "{\"public_id\":\"s3\",\"rank\":\"3\",\"title\":\"合法字符串数字\",\"heat\":\"42.5\",\"source_count\":\"0\"}"
+    + "]}]\n";
+  const html = `<html><body><script>self.__next_f.push([1,${JSON.stringify(payload)}])</script></body></html>`;
+  const result = parseTodayForAi(html);
+  const byTitle = new Map(result.hotTopics.map((t) => [t.title, t]));
+  assert.equal(byTitle.get("布尔值测试").rank, 1);
+  assert.equal(byTitle.get("布尔值测试").heat, null);
+  assert.equal(byTitle.get("布尔值测试").sourceCount, null);
+  assert.equal(byTitle.get("空白测试").rank, 2);
+  assert.equal(byTitle.get("空白测试").heat, null);
+  assert.equal(byTitle.get("空白测试").sourceCount, null);
+  assert.equal(byTitle.get("合法字符串数字").rank, 3);
+  assert.equal(byTitle.get("合法字符串数字").heat, 42.5);
+  assert.equal(byTitle.get("合法字符串数字").sourceCount, 0);
+});
+
+test("parseTodayForAi falls back to HTML independently for news and strips script/style before date matching", () => {
+  const payload = "5:[\"$\",\"div\",null,{\"radar\":[{\"public_id\":\"h1\",\"rank\":1,\"title\":\"Flight 热点\",\"heat\":10}]}]\n";
+  const html = `
+    <html>
+      <head>
+        <style>/* >1月1日< */</style>
+        <script>self.__next_f.push([1,${JSON.stringify(payload)}])</script>
+      </head>
+      <body>
+        <div>12月5日</div>
+        <script>const decoy = ">9月9日<";</script>
+        <ul>
+          <li id="feed-card-mix">
+            <time>09:15</time>
+            <article>
+              <h3><a href="/zh/news/mix">HTML 回退快讯</a></h3>
+              <p>导语</p>
+              <p>正文</p>
+            </article>
+          </li>
+        </ul>
+      </body>
+    </html>
+  `;
+  const result = parseTodayForAi(html);
+  assert.equal(result.hotTopics.length, 1);
+  assert.equal(result.hotTopics[0].title, "Flight 热点");
+  assert.equal(result.news.length, 1);
+  assert.equal(result.news[0].title, "HTML 回退快讯");
+  assert.equal(result.news[0].publishedAtDate, "12月5日");
+});
+
+test("readBoundedText cancels response body when content-length exceeds limit", async () => {
+  let cancelled = 0;
+  await assert.rejects(() => readBoundedText({
+    headers: new Headers({ "content-length": "999" }),
+    body: { cancel: async () => { cancelled += 1; } },
+  }, 100), /响应体过大/);
+  assert.equal(cancelled, 1);
+});
+
+test("fetchTodayHtml rejects redirect URLs with non-default HTTPS ports", async () => {
+  await assert.rejects(() => fetchTodayHtml("https://todayforai.com/zh/news", async () => ({
+    status: 302,
+    headers: new Headers({ location: "https://todayforai.com:8443/zh/news" }),
+    body: { cancel: async () => {} },
+  })), /非受信任域名/);
+
+  let hops = 0;
+  const html = await fetchTodayHtml("https://todayforai.com/zh/news", async () => {
+    hops += 1;
+    if (hops === 1) {
+      return {
+        status: 302,
+        headers: new Headers({ location: "https://www.todayforai.com:443/zh/news" }),
+        body: { cancel: async () => {} },
+      };
+    }
+    return { ok: true, status: 200, headers: new Headers(), text: async () => "<html>ok443</html>" };
+  });
+  assert.equal(html, "<html>ok443</html>");
+});
+
+test("fetchTodayForAi shares a single timeout signal across news and hot requests", async () => {
+  const signals = [];
+  const newsOnlyHtml = `
+    <div>12月5日</div>
+    <ul>
+      <li id="feed-card-only">
+        <time>09:15</time>
+        <article><h3><a href="/zh/news/only">仅快讯</a></h3></article>
+      </li>
+    </ul>
+  `;
+  const hotHtml = `
+    <main>
+      <h1>AI 全网热点榜</h1>
+      <article><span>NO.01</span><h2><a href="/zh/story/h1">补齐热点</a></h2></article>
+    </main>
+  `;
+  const data = await fetchTodayForAi(async (url, opts) => {
+    signals.push(opts.signal);
+    const body = String(url).includes("/zh/hot") ? hotHtml : newsOnlyHtml;
+    return { ok: true, status: 200, headers: new Headers(), text: async () => body };
+  }, 5_000);
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0], signals[1]);
+  assert.equal(data.news.length, 1);
+  assert.equal(data.hotTopics.length, 1);
+});
+
+test("ai-news client only updates lastLoadedAt when response is not stale", async () => {
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const clientSource = await readFile(join(__dirname, "..", "lib", "client.js"), "utf8");
+  let loadedExports = null;
+  let registeredComponent = null;
+  let fetchCount = 0;
+  let returnStale = true;
+  let now = 1_000_000;
+  const effectCleanups = [];
+  const visListeners = new Set();
+
+  const mockWindow = {
+    location: { origin: "http://127.0.0.1:3080" },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    __ModuleLoader__: {
+      load({ factory }) {
+        loadedExports = factory((id) => {
+          if (id === "react") {
+            return {
+              Fragment: Symbol("Fragment"),
+              createElement: (type, props, ...children) => ({ type, props, children }),
+              useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+              useEffect: (fn) => { const c = fn(); if (typeof c === "function") effectCleanups.push(c); },
+              useRef: (init) => ({ current: init }),
+            };
+          }
+          throw new Error("unexpected require: " + id);
+        });
+      },
+    },
+  };
+  const mockDocument = {
+    hidden: false,
+    head: { appendChild(n) { n.isConnected = true; } },
+    createElement() { return { dataset: {}, textContent: "", isConnected: false, remove() { this.isConnected = false; } }; },
+    addEventListener(type, fn) { if (type === "visibilitychange") visListeners.add(fn); },
+    removeEventListener(type, fn) { if (type === "visibilitychange") visListeners.delete(fn); },
+  };
+  const fakeDate = Object.assign(function FakeDate(...args) { return new Date(...args); }, { now: () => now });
+  vm.runInNewContext(clientSource, {
+    window: mockWindow,
+    document: mockDocument,
+    URL,
+    Date: fakeDate,
+    Intl,
+    Set,
+    Array,
+    String,
+    Number,
+    Math,
+    Object,
+    Error,
+    console,
+    fetch: async () => {
+      fetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          news: [{ id: "n1", title: "快讯", url: "https://todayforai.com/zh/news/1" }],
+          hotTopics: [],
+          sourceStatus: [],
+          updatedAt: new Date(now).toISOString(),
+          stale: returnStale,
+          error: returnStale ? "stale" : "",
+        }),
+      };
+    },
+  });
+
+  loadedExports.apply({
+    get: (k) => (k === "slots" ? {
+      inject(_name, fn) { return fn(); },
+      register(_meta, comp) { registeredComponent = comp; return () => {}; },
+    } : undefined),
+    effect(fn) { const c = fn(); if (typeof c === "function") effectCleanups.push(c); },
+  });
+
+  registeredComponent();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCount, 1);
+
+  // Stale response did NOT advance lastLoadedAt, so visibility resume triggers another fetch immediately
+  now += 1_000;
+  for (const fn of visListeners) fn();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCount, 2);
+
+  // Non-stale response advances lastLoadedAt, so visibility resume within REFRESH_MS skips fetch
+  returnStale = false;
+  now += 16 * 60 * 1000;
+  for (const fn of visListeners) fn();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCount, 3);
+
+  now += 1_000;
+  for (const fn of visListeners) fn();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCount, 3);
+
+  for (const c of effectCleanups) c();
 });

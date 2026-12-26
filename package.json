@@ -16,9 +16,7 @@
     "test": "node --test"
   },
   "files": [
-    "lib/index.js",
-    "lib/client.js",
-    "lib/request-trust.js",
+    "lib",
     "docs",
     "cordis.patch.yml",
     "README.md",
