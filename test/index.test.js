@@ -614,6 +614,8 @@ test("ai-news client only updates lastLoadedAt when response is not stale", asyn
     location: { origin: "http://127.0.0.1:3080" },
     setInterval: () => 1,
     clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
     __ModuleLoader__: {
       load({ factory }) {
         loadedExports = factory((id) => {
@@ -701,4 +703,369 @@ test("ai-news client only updates lastLoadedAt when response is not stale", asyn
   assert.equal(fetchCount, 3);
 
   for (const c of effectCleanups) c();
+});
+
+test("parseTodayHotBoard caps hot topics at 10 sorted by rank", () => {
+  const stories = Array.from({ length: 12 }, (_, idx) => ({
+    public_id: `story-${12 - idx}`,
+    rank: 12 - idx,
+    title: `热点 ${12 - idx}`,
+    category: "llm",
+    heat: 100 - (12 - idx),
+    source_count: 3,
+  }));
+  const payload = `5:["$","div",null,{"stories":${JSON.stringify(stories)}}]\n`;
+  const html = `<html><body><script>self.__next_f.push([1,${JSON.stringify(payload)}])</script></body></html>`;
+  const topics = parseTodayHotBoard(html);
+  assert.equal(topics.length, 10);
+  assert.deepEqual(topics.map((t) => t.rank), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.equal(topics[0].title, "热点 1");
+  assert.equal(topics[9].title, "热点 10");
+});
+
+test("fetchTodayForAi fetches /zh/hot concurrently, upgrades 5 radar items to 10, falls back on /zh/hot error, and rejects on /zh/news error", async () => {
+  const makeNewsHtml = (radarCount) => {
+    const radar = Array.from({ length: radarCount }, (_, idx) => ({
+      public_id: `radar-${idx + 1}`,
+      rank: idx + 1,
+      title: `雷达热点 ${idx + 1}`,
+      heat: 50 - idx,
+      source_count: 2,
+    }));
+    const items = [{
+      id: "news-1",
+      url: "https://www.ithome.com/1.htm",
+      source_name: "IT之家",
+      title: "快讯 1",
+      published_at: "2026-12-31T10:00:00+08:00",
+    }];
+    const payload = `5:["$","div",null,${JSON.stringify({ items, radar })}]\n`;
+    return `<html><body><script>self.__next_f.push([1,${JSON.stringify(payload)}])</script></body></html>`;
+  };
+  const makeHotHtml = (count) => {
+    const stories = Array.from({ length: count }, (_, idx) => ({
+      public_id: `hot-${idx + 1}`,
+      rank: idx + 1,
+      title: `榜单热点 ${idx + 1}`,
+      heat: 90 - idx,
+      source_count: 5,
+    }));
+    const payload = `5:["$","div",null,${JSON.stringify({ stories })}]\n`;
+    return `<html><body><script>self.__next_f.push([1,${JSON.stringify(payload)}])</script></body></html>`;
+  };
+
+  // Upgrades 5 radar items to 10 hot board items and requests both URLs before resolving
+  const startedUrls = [];
+  const upgraded = await fetchTodayForAi(async (url) => {
+    startedUrls.push(String(url));
+    const body = String(url).includes("/zh/hot") ? makeHotHtml(12) : makeNewsHtml(5);
+    return { ok: true, status: 200, headers: new Headers(), text: async () => body };
+  }, 5_000);
+  assert.equal(startedUrls.length, 2);
+  assert.ok(startedUrls.some((u) => u.includes("/zh/news")));
+  assert.ok(startedUrls.some((u) => u.includes("/zh/hot")));
+  assert.equal(upgraded.hotTopics.length, 10);
+  assert.equal(upgraded.hotTopics[0].title, "榜单热点 1");
+  assert.equal(upgraded.hotTopics[9].title, "榜单热点 10");
+
+  // Falls back cleanly to 5 radar items if /zh/hot fails
+  const fallback = await fetchTodayForAi(async (url) => {
+    if (String(url).includes("/zh/hot")) throw new Error("hot page down");
+    return { ok: true, status: 200, headers: new Headers(), text: async () => makeNewsHtml(5) };
+  }, 5_000);
+  assert.equal(fallback.news.length, 1);
+  assert.equal(fallback.hotTopics.length, 5);
+  assert.equal(fallback.hotTopics[0].title, "雷达热点 1");
+
+  // Rejects when /zh/news fails
+  await assert.rejects(() => fetchTodayForAi(async (url) => {
+    if (String(url).includes("/zh/news")) throw new Error("news page down");
+    return { ok: true, status: 200, headers: new Headers(), text: async () => makeHotHtml(10) };
+  }, 5_000), /news page down/);
+});
+
+test("ai-news client renders 10 single-line hot topics, 8 news items, tooltips, and fixed CSS", async () => {
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const clientSource = await readFile(join(__dirname, "..", "lib", "client.js"), "utf8");
+  let loadedExports = null;
+  let registeredComponent = null;
+  const styleNodes = [];
+  const effectCleanups = [];
+
+  const mockReact = {
+    Fragment: Symbol("Fragment"),
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: (fn) => { const c = fn(); if (typeof c === "function") effectCleanups.push(c); },
+    useRef: (init) => ({ current: init }),
+  };
+
+  const mockWindow = {
+    location: { origin: "http://127.0.0.1:3080" },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    __ModuleLoader__: {
+      load({ factory }) {
+        loadedExports = factory((id) => {
+          if (id === "react") return mockReact;
+          throw new Error("unexpected require: " + id);
+        });
+      },
+    },
+  };
+  const mockDocument = {
+    hidden: false,
+    head: { appendChild(n) { n.isConnected = true; styleNodes.push(n); } },
+    createElement() { return { dataset: {}, textContent: "", isConnected: false, remove() { this.isConnected = false; } }; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const hotTopics = Array.from({ length: 12 }, (_, idx) => ({
+    id: `hot-${idx + 1}`,
+    rank: idx + 1,
+    title: `热点标题 ${idx + 1}`,
+    category: "大模型",
+    heat: 60 - idx,
+    sourceCount: 5,
+    url: `https://todayforai.com/zh/story/hot-${idx + 1}`,
+  }));
+  const news = Array.from({ length: 12 }, (_, idx) => ({
+    id: `news-${idx + 1}`,
+    title: `快讯标题 ${idx + 1}`,
+    publishedAt: `16:${String(50 - idx).padStart(2, "0")}`,
+    publishedAtDate: "12月31日",
+    sourceName: "IT之家",
+    url: `https://todayforai.com/zh/news/${idx + 1}`,
+  }));
+
+  vm.runInNewContext(clientSource, {
+    window: mockWindow,
+    document: mockDocument,
+    URL,
+    Date,
+    Intl,
+    Set,
+    Array,
+    String,
+    Number,
+    Math,
+    Object,
+    Error,
+    console,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        hotTopics,
+        news,
+        sourceStatus: [],
+        updatedAt: "2026-12-31T09:00:00.000Z",
+        stale: false,
+        error: "",
+      }),
+    }),
+  });
+
+  loadedExports.apply({
+    get: (k) => (k === "slots" ? {
+      inject(_name, fn) { return fn(); },
+      register(_meta, comp) { registeredComponent = comp; return () => {}; },
+    } : undefined),
+    effect(fn) { const c = fn(); if (typeof c === "function") effectCleanups.push(c); },
+  });
+
+  const renderTree = (node) => {
+    if (Array.isArray(node)) return node.flatMap(renderTree);
+    if (!node || typeof node !== "object") return node;
+    if (typeof node.type === "function") return renderTree(node.type(node.props));
+    return { ...node, children: (node.children || []).flatMap(renderTree) };
+  };
+  const collect = (node, predicate, out = []) => {
+    if (Array.isArray(node)) {
+      for (const item of node) collect(item, predicate, out);
+      return out;
+    }
+    if (!node || typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    if (Array.isArray(node.children)) collect(node.children, predicate, out);
+    return out;
+  };
+
+  // Trigger initial fetch inside useEffect, wait for it to resolve, then re-render tree
+  registeredComponent();
+  await new Promise((r) => setTimeout(r, 15));
+  const tree = renderTree(registeredComponent());
+
+  const hotRows = collect(tree, (n) => n.props?.className === "dsh-ai-news-hot");
+  const newsRows = collect(tree, (n) => n.props?.className === "dsh-ai-news-item");
+  assert.equal(hotRows.length, 10);
+  assert.equal(newsRows.length, 8);
+  assert.equal(collect(tree, (n) => n.props?.className === "dsh-ai-news-hot-meta").length, 0);
+  assert.equal(collect(tree, (n) => n.props?.className === "dsh-ai-news-item-source").length, 0);
+  assert.equal(hotRows[0].props.title, "热点标题 1\n大模型 · 🔥 60 · 5 个信源");
+  assert.equal(newsRows[0].props.title, "快讯标题 1\n12月31日 16:50 · IT之家");
+
+  const css = styleNodes[0]?.textContent || "";
+  assert.ok(css.includes('.dsh-ai-news-rank[data-rank="1"]'));
+  assert.ok(css.includes('.dsh-ai-news-rank[data-rank="2"]'));
+  assert.ok(css.includes('.dsh-ai-news-rank[data-rank="3"]'));
+  assert.ok(css.includes("width:400px"));
+  assert.ok(css.includes(".dsh-ai-news-section + .dsh-ai-news-section"));
+  assert.match(css, /\.dsh-ai-news-time\s*\{[^}]*text-align:left;/);
+  assert.ok(!css.includes("prefers-reduced-motion"));
+  assert.ok(!css.includes(".dsh-ai-news-panel::before"));
+  assert.match(css, /\.dsh-ai-news-popover\s*\{[^}]*top:100%;[^}]*padding-top:6px;/);
+  assert.ok(css.includes('.dsh-ai-news-hover[data-open="true"] .dsh-ai-news-popover'));
+  assert.ok(css.includes("@media (max-width:640px) { .dsh-ai-news-ticker { width:150px; max-width:40vw; } .dsh-ai-news-popover { right:-6px; }"));
+
+  const popovers = collect(tree, (n) => n.props?.className === "dsh-ai-news-popover");
+  assert.equal(popovers.length, 1);
+  assert.equal(collect(popovers[0], (n) => n.props?.className === "dsh-ai-news-panel").length, 1);
+
+  for (const c of effectCleanups) c();
+});
+
+test("ai-news client keeps popover open during 180ms hover grace period", async () => {
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const clientSource = await readFile(join(__dirname, "..", "lib", "client.js"), "utf8");
+  let loadedExports = null;
+  let registeredComponent = null;
+  const hooks = [];
+  let hookIdx = 0;
+  const pendingEffects = [];
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  const mockReact = {
+    Fragment: Symbol("Fragment"),
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState(init) {
+      const idx = hookIdx++;
+      if (!(idx in hooks)) hooks[idx] = typeof init === "function" ? init() : init;
+      const setState = (next) => {
+        hooks[idx] = typeof next === "function" ? next(hooks[idx]) : next;
+      };
+      return [hooks[idx], setState];
+    },
+    useRef(init) {
+      const idx = hookIdx++;
+      if (!(idx in hooks)) hooks[idx] = { current: init };
+      return hooks[idx];
+    },
+    useEffect(fn, deps) {
+      const idx = hookIdx++;
+      const prev = hooks[idx];
+      const changed = !prev || !deps || deps.length !== prev.deps?.length || deps.some((d, i) => d !== prev.deps[i]);
+      if (changed) {
+        pendingEffects.push(() => {
+          if (typeof prev?.cleanup === "function") prev.cleanup();
+          hooks[idx] = { deps, cleanup: fn() };
+        });
+      }
+    },
+  };
+
+  const mockWindow = {
+    location: { origin: "http://127.0.0.1:3080" },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    __ModuleLoader__: {
+      load({ factory }) {
+        loadedExports = factory((id) => {
+          if (id === "react") return mockReact;
+          throw new Error("unexpected require: " + id);
+        });
+      },
+    },
+  };
+  const mockDocument = {
+    hidden: false,
+    head: { appendChild(n) { n.isConnected = true; } },
+    createElement() { return { dataset: {}, textContent: "", isConnected: false, remove() { this.isConnected = false; } }; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const cleanups = [];
+  vm.runInNewContext(clientSource, {
+    window: mockWindow,
+    document: mockDocument,
+    URL,
+    Date,
+    Intl,
+    Set,
+    Array,
+    String,
+    Number,
+    Math,
+    Object,
+    Error,
+    console,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ hotTopics: [], news: [], sourceStatus: [], updatedAt: "2026-12-31T09:00:00.000Z", stale: false, error: "" }),
+    }),
+  });
+
+  loadedExports.apply({
+    get: (k) => (k === "slots" ? {
+      inject(_name, fn) { return fn(); },
+      register(_meta, comp) { registeredComponent = comp; return () => {}; },
+    } : undefined),
+    effect(fn) { const c = fn(); if (typeof c === "function") cleanups.push(c); },
+  });
+
+  const render = () => {
+    hookIdx = 0;
+    pendingEffects.length = 0;
+    const node = registeredComponent();
+    for (const run of pendingEffects.splice(0)) run();
+    return node.children[0];
+  };
+
+  let hover = render();
+  assert.equal(hover.props["data-open"], undefined);
+
+  hover.props.onMouseEnter();
+  hover = render();
+  assert.equal(hover.props["data-open"], "true");
+
+  // Leaving starts a 180ms timer without closing immediately
+  hover.props.onMouseLeave();
+  hover = render();
+  assert.equal(hover.props["data-open"], "true");
+  assert.equal(timers.size, 1);
+  const [[firstTimerId, firstTimer]] = [...timers.entries()];
+  assert.equal(firstTimer.ms, 180);
+
+  // Re-entering before 180ms cancels the timer and keeps the panel open
+  hover.props.onMouseEnter();
+  assert.equal(timers.has(firstTimerId), false);
+  hover = render();
+  assert.equal(hover.props["data-open"], "true");
+
+  // Letting the timer fire closes the panel
+  hover.props.onMouseLeave();
+  assert.equal(timers.size, 1);
+  for (const [, t] of [...timers.entries()]) t.fn();
+  timers.clear();
+  hover = render();
+  assert.equal(hover.props["data-open"], undefined);
+
+  for (const h of hooks) {
+    if (h && typeof h.cleanup === "function") h.cleanup();
+  }
+  for (const c of cleanups) c();
 });
